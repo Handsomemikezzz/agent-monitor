@@ -114,6 +114,7 @@ enum L {
             switch s.reason {
             case "question": base = zh ? "有问题要问你" : "Has a question"
             case "plan": base = zh ? "等你确认计划" : "Plan to review"
+            case "attention": base = kind(.waiting)
             default: base = zh ? "等待审批" : "Needs approval"
             }
             return s.detail.isEmpty ? base : "\(base) · \(s.detail)"
@@ -150,7 +151,13 @@ final class Store: ObservableObject {
     private var watcher: DispatchSourceFileSystemObject?
     private var t3Watcher: DispatchSourceFileSystemObject?
     private var t3Debouncer: DispatchWorkItem?
+    private var t3Deadline: DispatchTime?
+    private var orcaReload: DispatchWorkItem?
+    private var lastReload = DispatchTime.now()
     private var claudeStream: FSEventStreamRef?
+    private var orcaStream: FSEventStreamRef?
+    private var orcaWalWatchers: [String: DispatchSourceFileSystemObject] = [:]
+    private var orcaObservers: [NSObjectProtocol] = []
     private var timer: Timer?
     private var loading = false
     private var again = false
@@ -164,6 +171,21 @@ final class Store: ObservableObject {
         watch()
         watchT3()
         watchClaude()
+        watchOrca()
+        let workspace = NSWorkspace.shared.notificationCenter
+        orcaObservers = [NSWorkspace.didLaunchApplicationNotification,
+                         NSWorkspace.didTerminateApplicationNotification,
+                         NSWorkspace.didActivateApplicationNotification].map { name in
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.bundleIdentifier == "com.stablyai.orca", let self = self else { return }
+                if name == NSWorkspace.didLaunchApplicationNotification {
+                    self.watchOrca()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.watchOrcaWals() }
+                }
+                self.reload()
+            }
+        }
         // Hooks cover most changes the moment they happen (see watch()). This timer only
         // catches the few that send no hook, such as Esc in Claude Code or reading a
         // session in the app, so it runs only while there's a session on the badge.
@@ -174,20 +196,39 @@ final class Store: ObservableObject {
         reload()
     }
 
-    /// The hooks replace files in the state folder; any change there means "look again".
+    deinit {
+        for observer in orcaObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        for watcher in orcaWalWatchers.values { watcher.cancel() }
+        if let stream = orcaStream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+
+    /// Hooks and explicit read actions touch this file. Scan writes never touch it.
     private func watch() {
         try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
-        let fd = open(stateDir, O_EVTONLY)
+        let path = stateDir + "/.changed"
+        let fd = open(path, O_EVTONLY | O_CREAT, mode_t(0o600))
         guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete],
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.attrib, .rename, .delete],
                                                             queue: .main)
-        src.setEventHandler { [weak self] in self?.reload() }
+        src.setEventHandler { [weak self, weak src] in
+            guard let self = self else { return }
+            let flags = src?.data ?? []
+            if flags.contains(.delete) || flags.contains(.rename) {
+                self.watcher?.cancel()
+                self.watch()
+            }
+            self.reload()
+        }
         src.setCancelHandler { close(fd) }
         src.resume()
         watcher = src
     }
 
-    /// T3 Code writes its state to SQLite WAL instead of hooks; watch it with a short debounce.
+    /// T3 Code writes its state to SQLite WAL instead of hooks.
     private func watchT3() {
         t3Watcher?.cancel()
         t3Watcher = nil
@@ -203,7 +244,7 @@ final class Store: ObservableObject {
         let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: .main)
         src.setEventHandler { [weak self, weak src] in
             guard let self = self else { return }
-            self.scheduleReload()
+            self.scheduleT3Reload()
             let flags = src?.data ?? []
             if !watchingWal || flags.contains(.delete) || flags.contains(.rename) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.watchT3() }
@@ -223,7 +264,7 @@ final class Store: ObservableObject {
                                        retain: nil, release: nil, copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
             guard let info = info else { return }
-            Unmanaged<Store>.fromOpaque(info).takeUnretainedValue().scheduleReload()
+            Unmanaged<Store>.fromOpaque(info).takeUnretainedValue().reload()
         }
         let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
         guard let stream = FSEventStreamCreate(nil, callback, &ctx, [dir] as CFArray,
@@ -234,16 +275,119 @@ final class Store: ObservableObject {
         claudeStream = stream
     }
 
-    private func scheduleReload() {
-        t3Debouncer?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.reload() }
+    private static let orcaDir = NSHomeDirectory() + "/Library/Application Support/orca"
+    private static let orcaWals = [
+        "agent-session-domain.db-wal",
+        "agent-hooks/last-status.db-wal"
+    ].map { orcaDir + "/" + $0 }
+    private static let orcaFiles = Set([
+        "orca-runtime.json", "agent-session-domain.db", "agent-session-domain.db-wal",
+        "agent-hooks/last-status.db", "agent-hooks/last-status.db-wal"
+    ].map { orcaDir + "/" + $0 })
+
+    /// Orca writes chat and terminal updates in place to its SQLite WALs. FSEvents does
+    /// not report writes on an already-open WAL descriptor until close, so attach
+    /// DispatchSource vnode watchers to each live WAL and use FSEvents to catch creation,
+    /// checkpointing, and runtime file changes.
+    private func watchOrca() {
+        guard FileManager.default.fileExists(atPath: "/Applications/Orca.app") else { return }
+        watchOrcaWals()
+        guard orcaStream == nil else { return }
+        let dir = Self.orcaDir
+        let paths = FileManager.default.fileExists(atPath: dir) ? [dir] : [(dir as NSString).deletingLastPathComponent]
+        var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                       retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, count, eventPaths, flags, _ in
+            guard let info = info else { return }
+            let store = Unmanaged<Store>.fromOpaque(info).takeUnretainedValue()
+            let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
+            if paths.contains(where: { Store.orcaFiles.contains($0) || $0 == Store.orcaDir }) ||
+                (0..<count).contains(where: { flags[$0] & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 }) {
+                store.watchOrcaWals()
+                store.scheduleOrcaReload()
+            }
+        }
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents |
+                                             kFSEventStreamCreateFlagNoDefer |
+                                             kFSEventStreamCreateFlagUseCFTypes)
+        guard let stream = FSEventStreamCreate(nil, callback, &ctx, paths as CFArray,
+                                               FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.2, flags)
+        else { return }
+        FSEventStreamSetDispatchQueue(stream, .main)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return
+        }
+        orcaStream = stream
+    }
+
+    private func watchOrcaWals() {
+        for wal in Self.orcaWals {
+            guard orcaWalWatchers[wal] == nil else { continue }
+            let fd = open(wal, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd, eventMask: [.write, .extend, .rename, .delete], queue: .main)
+            src.setEventHandler { [weak self, weak src] in
+                guard let self = self else { return }
+                self.scheduleOrcaReload()
+                let flags = src?.data ?? []
+                if flags.contains(.delete) || flags.contains(.rename) {
+                    self.orcaWalWatchers.removeValue(forKey: wal)?.cancel()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        self?.watchOrcaWals()
+                    }
+                }
+            }
+            src.setCancelHandler { close(fd) }
+            src.resume()
+            orcaWalWatchers[wal] = src
+        }
+    }
+
+    /// T3 Code writes to its SQLite WAL; debounce bursts by 0.25s, capped at 3s max wait.
+    private func scheduleT3Reload() {
+        let now = DispatchTime.now()
+        let maxDeadline = t3Deadline ?? (now + 3)
+        t3Deadline = maxDeadline
+        let debounced = now + .milliseconds(250)
+        if debounced >= maxDeadline {
+            if t3Debouncer != nil { return }
+        } else {
+            t3Debouncer?.cancel()
+        }
+        let item = DispatchWorkItem { [weak self] in
+            self?.t3Debouncer = nil
+            self?.t3Deadline = nil
+            self?.reload()
+        }
         t3Debouncer = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: min(debounced, maxDeadline), execute: item)
+    }
+
+    /// Throttle Orca WAL bursts to at most once every 3s, keeping one trailing scan pending.
+    private func scheduleOrcaReload() {
+        guard orcaReload == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            self?.orcaReload = nil
+            self?.reload()
+        }
+        orcaReload = item
+        // Keep one scan pending even if the writes stop before the deadline.
+        let deadline = max(lastReload + 3, .now() + .milliseconds(200))
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: item)
     }
 
     /// Runs `agent-status status`. Calls that arrive while one is running are folded into one more run.
     func reload() {
         if loading { again = true; return }
+        t3Debouncer?.cancel()
+        t3Debouncer = nil
+        t3Deadline = nil
+        orcaReload?.cancel()
+        orcaReload = nil
+        lastReload = .now()
         loading = true
         work.async { [self] in
             let data = run(["status"])

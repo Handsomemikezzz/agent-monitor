@@ -37,11 +37,14 @@ RECENT = 24 * 3600
 
 CODEX_HOME = os.environ.get("CODEX_HOME", "~/.codex")
 T3_USERDATA = os.environ.get("T3_USERDATA", "~/.t3/userdata")
+ORCA_DATA = "~/Library/Application Support/orca"
+ORCA_APP = "/Applications/Orca.app"
 
 CLAUDE_BUNDLE = "com.anthropic.claudefordesktop"
 CLAUDE_CLI_BUNDLE = "com.anthropic.claude-code"  # the CLI itself ships as an .app
 CODEX_BUNDLE = "com.openai.codex"
 T3_BUNDLE = "com.t3tools.t3code"
+ORCA_BUNDLE = "com.stablyai.orca"
 ANTIGRAVITY_BUNDLES = ("com.google.antigravity", "com.google.antigravity-ide")
 
 ASK_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
@@ -71,11 +74,17 @@ def load(key):
         return None
 
 
-def save(key, rec):
+def save(key, rec, notify=False):
     tmp = _path(key) + ".tmp"
     with open(tmp, "w") as f:
         json.dump(rec, f, ensure_ascii=False)
     os.replace(tmp, _path(key))
+    if notify:
+        # Only hooks and explicit actions notify the menu bar. A scan's
+        # corrections are already in its output and must not trigger another scan.
+        path = os.path.join(STATE_DIR, ".changed")
+        with open(path, "a"):
+            os.utime(path, None)
 
 
 def remove(key):
@@ -213,11 +222,11 @@ def cmd_hook(tool, raw, event=""):
                 if cur.get("state") in ("running", "waiting"):
                     cur.update(state="idle", reason="", updated_at=int(time.time()), since=int(time.time()))
                     cur.pop("detail", None)
-                    save(key, cur)
+                    save(key, cur, notify=True)
                 return
             if cur and not cur.get("hidden"):
                 cur["hidden"] = True
-                save(key, cur)
+                save(key, cur, notify=True)
             return
         state, reason = nxt
         rec = dict(cur or {})
@@ -239,6 +248,7 @@ def cmd_hook(tool, raw, event=""):
             "cwd": cwd,
             "title": os.path.basename(cwd.rstrip("/")) or agent.label,
             "updated_at": int(time.time()),
+            "standalone_hook_at": time.time_ns() // 1000000,
         })
         jump = agent.jump(ev["sid"], data)
         # A deep link found once is better than a later, vaguer guess.
@@ -257,7 +267,7 @@ def cmd_hook(tool, raw, event=""):
                 rec["seen"], rec["seen_at"] = True, int(time.time())
         elif state in ("running", "idle"):
             rec["seen"] = True
-        save(key, rec)
+        save(key, rec, notify=True)
 
 
 # ---------------------------------------------------------------- helpers for adapters
@@ -298,20 +308,20 @@ def _frontmost():
     return out.rsplit("=", 1)[-1].strip().strip('"') or None
 
 
-def _sqlite_rows(pattern, query, params, default=()):
+def _sqlite_rows(pattern, query, params, default=(), timeout=1, *, literal=False, immutable=False):
     """Rows from the newest read-only SQLite file matching `pattern`, or `default` if
     there's none or its schema isn't what we expect (it's another app's, and may change)."""
     import sqlite3
     import urllib.request
-    dbs = glob.glob(os.path.expanduser(pattern))
-    if not dbs:
-        return default
-    db = max(dbs, key=os.path.getmtime)
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % urllib.request.pathname2url(db), uri=True, timeout=1)
-        rows = con.execute(query, params).fetchall()
-        con.close()
-        return rows
+        path = os.path.expanduser(pattern)
+        db = path if literal else max(glob.glob(path), key=os.path.getmtime)
+        uri = "file:%s?mode=ro" % urllib.request.pathname2url(db)
+        con = sqlite3.connect(uri + ("&immutable=1" if immutable else ""), uri=True, timeout=timeout)
+        try:
+            return con.execute(query, params).fetchall()
+        finally:
+            con.close()
     except Exception:
         return default
 
@@ -505,6 +515,15 @@ def _t3_env():
     return "T3CODE_THREAD_ID" in os.environ or "T3_ACP_MCP_NODE" in os.environ
 
 
+def _orca_env():
+    """Orca supplies a session ID in chats and terminal or pane IDs in terminals."""
+    env = os.environ
+    return bool(env.get("ORCA_AGENT_SESSION_ID") or env.get("ORCA_TERMINAL_HANDLE")
+                or (env.get("ORCA_PANE_KEY") and env.get("ORCA_WORKTREE_ID"))
+                or env.get("CLAUDE_CODE_ENTRYPOINT") == "orca"
+                or env.get("__CFBundleIdentifier") == ORCA_BUNDLE)
+
+
 # ---------------------------------------------------------------- agents
 #
 # One adapter per agent. Each says how to install its hooks, how to read its hook
@@ -686,7 +705,7 @@ class Claude(Agent):
     _apps = {}  # pid -> the app it runs in (cached: a process doesn't move)
 
     def translate(self, event, data):
-        if _t3_env():
+        if _t3_env() or _orca_env():
             return None
         return _claude_style_event(event, data, ASK_TOOLS)
 
@@ -814,13 +833,23 @@ class Claude(Agent):
     def scan(self, recs, now, facts):
         self._live = self.live_sessions()
         for sid, d in self._live.items():
-            if not sid or d.get("spare") or d.get("kind") not in (None, "interactive") or not d.get("status"):
+            if not sid:
                 continue
             key = "claude-" + _safe(sid)
+            if d.get("entrypoint") == "orca":
+                if recs.pop(key, None) is not None:
+                    remove(key)
+                continue
+            if d.get("spare") or d.get("kind") not in (None, "interactive") or not d.get("status"):
+                continue
             desktop = d.get("entrypoint") == "claude-desktop"
             if not desktop and d["pid"] not in self._apps:
                 self._apps[d["pid"]] = _app_of(d["pid"])
             app = None if desktop else self._apps.get(d["pid"])
+            if app == ORCA_BUNDLE:
+                if recs.pop(key, None) is not None:
+                    remove(key)
+                continue
             if app == T3_BUNDLE:
                 continue  # a T3 Code thread; its own adapter shows it
             if key not in recs:
@@ -841,6 +870,8 @@ class Claude(Agent):
                 rec["name"] = d["name"]
             facts.setdefault(key, {})["live"] = (self.registry_state(d, rec.get("transcript")),
                                                  (d.get("statusUpdatedAt") or 0) / 1000)
+            if desktop or app:
+                facts[key]["standalone"] = True
         unread = self.desktop_unread()
         for sid, d in self.desktop_sessions(now - RECENT, unread or ()).items():
             key = "claude-" + _safe(sid)
@@ -891,7 +922,7 @@ class Codex(Agent):
     ]
 
     def translate(self, event, data):
-        if _t3_env() or not data.get("transcript_path"):
+        if _t3_env() or _orca_env() or not data.get("transcript_path"):
             # The Codex app runs short internal sessions of its own (summaries, safety
             # review) that fire hooks too. They have no transcript and no thread you
             # could open, so they aren't yours to track. T3 Code tracks its own threads.
@@ -955,7 +986,7 @@ class Codex(Agent):
         included), as thread ids. None if they can't be read."""
         rows = _sqlite_rows(
             os.path.join(CODEX_HOME, ".codex-global-state.sqlite"),
-            "SELECT value FROM settings WHERE key = 'electron-thread-read-state-v1'", (), default=None)
+            "SELECT value FROM settings WHERE key = 'electron-thread-read-state-v1'", (), default=None, literal=True)
         if not rows:
             return None
         try:
@@ -973,7 +1004,7 @@ class Codex(Agent):
         known = [r["session_id"] for r in recs.values() if r.get("tool") == "codex" and r.get("session_id")]
         ids = known + sorted(marked or ())
         rows = _sqlite_rows(
-            os.path.join(CODEX_HOME, "state_*.sqlite"),
+            os.path.join(glob.escape(os.path.expanduser(CODEX_HOME)), "state_*.sqlite"),
             "SELECT t.id, t.rollout_path, t.cwd, COALESCE(NULLIF(t.name, ''), t.title),"
             " t.archived, t.originator, t.thread_source, r.first_unread_turn"
             " FROM threads t LEFT JOIN thread_read_receipts r ON r.thread_id = t.id"
@@ -1051,7 +1082,7 @@ class Antigravity(Agent):
         sid = data.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
         roots = data.get("workspacePaths") or []
         path = data.get("transcriptPath") or ""
-        if _t3_env() or "/antigravity-acp/" in path or "/.t3/userdata/providers/" in path:
+        if _t3_env() or _orca_env() or "/antigravity-acp/" in path or "/.t3/userdata/providers/" in path:
             return None
         ev = {"sid": sid, "cwd": data.get("cwd") or (roots[0] if roots else ""),
               "transcript": os.path.expanduser(path) if path else ""}
@@ -1143,7 +1174,7 @@ class Antigravity(Agent):
             rows = _sqlite_rows(
                 os.path.join(d, "conversation_summaries.db"),
                 "SELECT conversation_id, title, nesting_depth FROM conversation_summaries"
-                " WHERE conversation_id IN (%s)" % ",".join("?" * len(mine)), list(mine))
+                " WHERE conversation_id IN (%s)" % ",".join("?" * len(mine)), list(mine), literal=True)
             for cid, title, depth in rows:
                 rec = recs[mine[cid]]
                 if title:
@@ -1222,7 +1253,7 @@ class T3Code(Agent):
             db,
             "SELECT thread_id, project_id, title, updated_at, archived_at, payload_json"
             " FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL",
-            (),
+            (), literal=True,
         )
         if not threads:
             for k, r in recs.items():
@@ -1231,7 +1262,7 @@ class T3Code(Agent):
             return
 
         env_id = self._env_id()
-        projects = dict(_sqlite_rows(db, "SELECT project_id, workspace_root FROM projection_projects", ()))
+        projects = dict(_sqlite_rows(db, "SELECT project_id, workspace_root FROM projection_projects", (), literal=True))
         runs = {}
         for tid, status, req_at, comp_at in _sqlite_rows(
             db,
@@ -1239,7 +1270,7 @@ class T3Code(Agent):
             " FROM orchestration_v2_projection_runs r"
             " JOIN (SELECT thread_id, MAX(ordinal) AS max_ord FROM orchestration_v2_projection_runs GROUP BY thread_id) m"
             " ON r.thread_id = m.thread_id AND r.ordinal = m.max_ord",
-            (),
+            (), literal=True,
         ):
             runs[tid] = (status, req_at, comp_at)
 
@@ -1249,7 +1280,7 @@ class T3Code(Agent):
             "SELECT thread_id, kind, created_at FROM orchestration_v2_projection_runtime_requests"
             " WHERE status IN ('pending', 'waiting') AND resolved_at IS NULL"
             " ORDER BY (kind = 'user_input') DESC, created_at DESC",
-            (),
+            (), literal=True,
         ):
             pending.setdefault(tid, (kind, created_at))
 
@@ -1258,7 +1289,7 @@ class T3Code(Agent):
             db,
             "SELECT thread_id, payload_json FROM orchestration_v2_projection_messages"
             " WHERE role = 'user' ORDER BY created_at DESC LIMIT 200",
-            (),
+            (), literal=True,
         ):
             if tid in prompts:
                 continue
@@ -1354,24 +1385,357 @@ class T3Code(Agent):
                 facts[key] = {"read": True}
 
 
-AGENTS = {a.name: a for a in (Claude(), Codex(), Antigravity(), T3Code())}
+class Orca(Agent):
+    """Read the live local Orca runtime, the same source as `orca agent list`."""
+    name, label, bundle = "orca", "Orca", ORCA_BUNDLE
+    STATES = {"working": "running", "blocked": "waiting", "waiting": "waiting", "done": "done"}
+    OFFLINE = object()
+    CHAT_PANE_PREFIX = "structured-agent-session-"
+    DISPLAY_FIELDS = {"cwd", "name", "prompt", "title"}
+
+    def translate(self, event, data):
+        return None
+
+    def present(self):
+        return os.path.isdir(ORCA_APP)
+
+    @staticmethod
+    def rpc(method, params, timeout=0.5):
+        """Return OFFLINE for an absent listener and None for a failed query."""
+        import socket
+        import stat
+        import uuid
+
+        try:
+            with open(os.path.join(os.path.expanduser(ORCA_DATA), "orca-runtime.json")) as f:
+                runtime = json.load(f)
+            endpoint = next(t["endpoint"] for t in runtime["transports"] if t["kind"] == "unix")
+            # The file contains Orca's local auth token. Only send it to our own
+            # Unix socket in a private directory, including when Orca uses /tmp.
+            parent = os.lstat(os.path.dirname(endpoint))
+            listener = os.lstat(endpoint)
+            uid = os.getuid()
+            if (not os.path.isabs(endpoint) or not stat.S_ISDIR(parent.st_mode)
+                    or parent.st_uid != uid or parent.st_mode & 0o077
+                    or not stat.S_ISSOCK(listener.st_mode) or listener.st_uid != uid):
+                return None
+            request_id = str(uuid.uuid4())
+            request = json.dumps({"id": request_id, "authToken": runtime["authToken"],
+                                  "method": method, "params": params})
+            deadline = time.monotonic() + timeout
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect(endpoint)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
+                sock.sendall((request + "\n").encode())
+                pending = bytearray()
+                while len(pending) < 4 * 1024 * 1024:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    sock.settimeout(remaining)
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    pending.extend(chunk)
+                    while (end := pending.find(b"\n")) >= 0:
+                        frame = json.loads(pending[:end])
+                        del pending[:end + 1]
+                        if frame.get("_keepalive"):
+                            continue
+                        if frame.get("id") == request_id and frame.get("ok") is True:
+                            result = frame.get("result")
+                            return result if isinstance(result, dict) else None
+                        if (frame.get("id") == request_id and
+                                (frame.get("error") or {}).get("code") == "method_not_found"):
+                            return {}  # caller can use an older read method
+                        return None
+        except (FileNotFoundError, ConnectionRefusedError):
+            return Orca.OFFLINE
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, StopIteration):
+            pass
+        return None
+
+    @staticmethod
+    def _db_rows(name, query):
+        """Rows from an Orca SQLite file, [] if absent, or None on read failure."""
+        db = os.path.join(os.path.expanduser(ORCA_DATA), name)
+        if not os.path.isfile(db):
+            return []
+        has_wal = os.path.isfile(db + "-wal")
+        if has_wal and not os.path.isfile(db + "-shm"):
+            return None  # opening this WAL would need to create a shared index
+        return _sqlite_rows(db, query, (), default=None, timeout=0.02, literal=True, immutable=not has_wal)
+
+    @staticmethod
+    def _native_id(link):
+        if not isinstance(link, dict):
+            return None
+        handle = link.get("handle") or {}
+        return handle.get("nativeId") or handle.get("threadId") or handle.get("sessionId")
+
+    @staticmethod
+    def _load_managed_cache():
+        try:
+            with open(os.path.join(STATE_DIR, ".orca-managed")) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    @staticmethod
+    def _save_managed_cache(data):
+        path = os.path.join(STATE_DIR, ".orca-managed")
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(tmp, "w") as f:
+                json.dump(data, f, ensure_ascii=False, sort_keys=True)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _decode_owners(entries):
+        out = {}
+        if not isinstance(entries, list):
+            return out
+        for item in entries:
+            if isinstance(item, list) and len(item) == 3 and item[0] and item[1]:
+                key = item[0], item[1]
+                out[key] = max(out.get(key, 0), item[2] or 0)
+        return out
+
+    @staticmethod
+    def _encode_owners(owners):
+        return [[tool, sid, at] for (tool, sid), at in sorted(owners.items())]
+
+    def managed_sessions(self, listed):
+        """Native IDs with current ownership or evidence that Orca created them."""
+        if not self.present():
+            return {}
+        owners = {}
+        panes, chats = {}, {}
+        for row in listed:
+            pane = row.get("paneKey") or ""
+            at = row.get("updatedAt") or 0
+            if pane:
+                panes[pane] = max(panes.get(pane, 0), at)
+            if pane.startswith(self.CHAT_PANE_PREFIX):
+                cid = pane.partition(":")[0].removeprefix(self.CHAT_PANE_PREFIX)
+                chats[cid] = max(chats.get(cid, 0), at)
+            if row.get("orcaSessionId") and (
+                    pane.startswith(self.CHAT_PANE_PREFIX) or row.get("kind") == "chat"):
+                cid = row["orcaSessionId"]
+                chats[cid] = max(chats.get(cid, 0), at)
+            sid = row.get("providerSessionId")
+            tool = row.get("agentType") or row.get("agent")
+            if sid and tool:
+                key = tool, sid
+                owners[key] = max(owners.get(key, 0), at)
+
+        cached = self._load_managed_cache()
+        next_cache = dict(cached)
+
+        domain_rows = self._db_rows(
+            "agent-session-domain.db",
+            "SELECT json_extract(record_json, '$.sessionId'), json_extract(record_json, '$.provider'),"
+            " json_extract(record_json, '$.updatedAt'), json_extract(record_json, '$.providerHandleChain')"
+            " FROM agent_session_records",
+        )
+        if domain_rows is None:
+            domain_owners = self._decode_owners(cached.get("domain"))
+        else:
+            domain_owners = {}
+            for chat, tool, updated, raw_links in domain_rows:
+                try:
+                    links = json.loads(raw_links or "[]")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(links, list) or not links:
+                    continue
+                sid = self._native_id(links[-1])
+                if sid and tool and (chat in chats or any(
+                        link.get("origin") == "created" and self._native_id(link) == sid for link in links)):
+                    key = tool, sid
+                    domain_owners[key] = max(domain_owners.get(key, 0), updated or 0, chats.get(chat, 0))
+            next_cache["domain"] = self._encode_owners(domain_owners)
+
+        hook_rows = self._db_rows(
+            "agent-hooks/last-status.db",
+            "SELECT CAST(substr(CAST(key AS BLOB), 7) AS TEXT),"
+            " json_extract(value, '$.payload.agentType'), json_extract(value, '$.providerSession.id')"
+            " FROM rows WHERE substr(key, 1, 5) = 'entry'",
+        )
+        if hook_rows is None:
+            hook_owners = self._decode_owners(cached.get("hooks"))
+        else:
+            hook_owners = {}
+            for pane, tool, sid in hook_rows:
+                if pane in panes and sid and tool:
+                    key = tool, sid
+                    hook_owners[key] = max(hook_owners.get(key, 0), panes[pane])
+            next_cache["hooks"] = self._encode_owners(hook_owners)
+
+        if next_cache != cached:
+            self._save_managed_cache(next_cache)
+        for src in (domain_owners, hook_owners):
+            for key, at in src.items():
+                owners[key] = max(owners.get(key, 0), at)
+        return owners
+
+    def rows(self):
+        # agent.list projects these same rows but drops the desktop's unread
+        # verdict, state start time and workspace path. The delta-capable
+        # snapshot path also avoids the legacy CLI route's PR backfill.
+        if not self.present():
+            return []
+        result = self.rpc("worktree.ps", {"limit": 10000, "acceptRowDelta": True,
+                                         "supportsWorktreeVisibilitySourceDefaults": True})
+        if result is self.OFFLINE:
+            return []
+        if result is None:
+            return None
+        if isinstance(result.get("worktrees"), list):
+            return [{**row, "worktreeId": w["worktreeId"], "hostId": w.get("hostId"),
+                     "cwd": w.get("path"), "workspace": w.get("displayName"),
+                     "title": row.get("conversationName") or row.get("displayName") or row.get("taskTitle")}
+                    for w in result["worktrees"] for row in w.get("agents", ())]
+        fallback = self.rpc("agent.list", {})
+        if fallback is self.OFFLINE:
+            return []
+        if isinstance(fallback, dict) and isinstance(fallback.get("agents"), list):
+            return fallback["agents"]
+        return None
+
+    def scan_rows(self, rows, recs, now, facts):
+        import hashlib
+
+        if rows is None:
+            return
+        latest = {}
+        for row in rows:
+            pane = row.get("paneKey") or ""
+            sid = row.get("orcaSessionId")
+            if not sid and pane:
+                # Terminal agents have no session id until their first report.
+                place = (row.get("hostId"), row.get("worktreeId"), pane)
+                sid = "pane-" + hashlib.sha256(repr(place).encode()).hexdigest()
+            if not sid or row.get("state") not in self.STATES:
+                continue
+            if sid not in latest or (row.get("updatedAt") or 0) > (latest[sid].get("updatedAt") or 0):
+                latest[sid] = row
+
+        for rec in recs.values():
+            if rec.get("tool") == self.name and rec.get("session_id") not in latest:
+                rec["hidden"] = True
+        for sid, row in latest.items():
+            key = "orca-" + _safe(sid)
+            status = row["state"]
+            state = "idle" if status == "done" and row.get("interrupted") else self.STATES[status]
+            ts = (row.get("updatedAt") or 0) / 1000
+            since = (row.get("stateStartedAt") or 0) / 1000
+            activity = row.get("activity") or {}
+            unread = bool(activity.get("unread")) if activity else None
+            rec = recs.get(key)
+            if rec is not None and since and since < rec.get("since", 0):
+                facts[key] = {"listed": True}
+                continue
+            if rec is None and (state == "idle" or (state == "done" and not unread and ts < now - RECENT)):
+                continue
+            cwd = row.get("cwd") or ""
+            if rec is None:
+                rec = recs[key] = _new_record(self.name, sid, cwd)
+            pane = row.get("paneKey") or ""
+            kind = row.get("kind") or ("chat" if pane.startswith(self.CHAT_PANE_PREFIX) else "terminal")
+            rec.pop("hidden", None)
+            rec.update(cwd=cwd, name=_first_line(row.get("title") or row.get("workspace")) or self.label,
+                       prompt=_first_line(row.get("prompt")),
+                       jump={"kind": "orca", "session_kind": kind, "host": row.get("hostId"),
+                             "worktree": row.get("worktreeId"), "pane": pane})
+            old = rec.get("state")
+            if state != old or since > rec.get("since", 0):
+                watched = old in ("running", "waiting")
+                rec["updated_at"] = rec["since"] = since or ts or now
+                rec["seen"] = state != "done" or not (unread if unread is not None else watched)
+                rec.pop("seen_at", None)
+                rec.pop("app_unread", None)
+            rec.update(state=state, reason="attention" if state == "waiting" else "")
+            facts[key] = {"listed": True}
+            if state == "done" and unread is not None:
+                facts[key].update(marked=unread and not rec.get("app_unread"), read=not unread)
+                rec["app_unread"] = unread
+
+    def open(self, jump):
+        worktree, pane = jump.get("worktree"), jump.get("pane")
+        if jump.get("host") == "local" and worktree and pane:
+            if jump.get("session_kind") == "chat":
+                session = pane.partition(":")[0].removeprefix(self.CHAT_PANE_PREFIX)
+                tab = "agent-session:" + session
+                target = {"worktree": "id:" + worktree}
+                result = self.rpc("session.tabs.list", target)
+                tabs = result.get("tabs") or () if isinstance(result, dict) else ()
+                # Only navigate to an existing native chat. Terminal tab
+                # activation can materialize a sleeping pane.
+                if pane.startswith(self.CHAT_PANE_PREFIX) and any(
+                        t.get("id") == tab and t.get("type") == "agent-session" for t in tabs):
+                    self.rpc("session.tabs.activate", dict(target, tabId=tab, navigation="host",
+                                                           intent="automatic"), timeout=0.5)
+            elif jump.get("session_kind") == "terminal":
+                terminal = self.rpc("terminal.resolvePane", {"worktreeId": worktree, "paneKey": pane})
+                handle = (terminal.get("terminal") or {}).get("handle") if isinstance(terminal, dict) else None
+                if handle:
+                    self.rpc("terminal.focus", {"terminal": handle, "navigation": "host"}, timeout=0.5)
+        # Like the other adapters, raise the app even when the pane is gone.
+        # This guard keeps the jump from starting Orca after it has quit.
+        script = 'if application id "%s" is running then tell application id "%s" to activate' % (
+            self.bundle, self.bundle)
+        try:
+            subprocess.run(["/usr/bin/osascript", "-e", script], timeout=1, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+AGENTS = {a.name: a for a in (Claude(), Codex(), Antigravity(), T3Code(), Orca())}
 
 
 # ---------------------------------------------------------------- collect
 
-def collect():
+def collect(orca_rows):
     """All sessions worth showing, with hook state corrected by what the agents
     record themselves. Writes back what changed. Call with the lock held."""
     now = time.time()
     recs = {r.pop("_key"): r for r in all_records()}
-    before = {k: json.dumps(r, sort_keys=True) for k, r in recs.items()}
+    before = {k: r.copy() for k, r in recs.items()}
     facts = {}  # per-session facts for this pass only
     for agent in AGENTS.values():
         agent.scan(recs, now, facts)
 
-    for key, rec in recs.items():
-        agent = AGENTS.get(rec.get("tool"))
+    orca = AGENTS["orca"]
+    orca.scan_rows(orca_rows, recs, now, facts)
+    # Retain the last known pane mapping during a brief connection failure.
+    listed = orca_rows if orca_rows is not None else [
+        {"orcaSessionId": r["session_id"], "paneKey": (r.get("jump") or {}).get("pane"),
+         "updatedAt": r.get("updated_at", 0) * 1000}
+        for r in recs.values() if r.get("tool") == orca.name and not r.get("hidden")
+    ]
+    orca_managed = orca.managed_sessions(listed)
+    for key, rec in list(recs.items()):
         x = facts.get(key, {})
+        owner_at = orca_managed.get((rec.get("tool"), rec.get("session_id")))
+        if owner_at is not None and not x.get("standalone") and rec.get("standalone_hook_at", 0) <= owner_at:
+            # Scope dedup to this view. A thread resumed elsewhere keeps its
+            # saved state, and a newer standalone hook can take precedence.
+            del recs[key]
+            continue
+        agent = AGENTS.get(rec.get("tool"))
+        if agent is orca and orca_rows is None:
+            continue
         path = rec.get("transcript")
         mtime = os.path.getmtime(path) if path and os.path.exists(path) else 0
         turn = agent.turn(path) if agent and mtime else None
@@ -1451,14 +1815,24 @@ def collect():
 
     shown = []
     for key, rec in recs.items():
+        is_orca = rec.get("tool") == orca.name
+        if is_orca and orca_rows is None:
+            if not rec.get("hidden"):
+                shown.append(dict(rec, _key=key))
+            continue
         # Housekeeping only: a record that isn't shown (seen, interrupted, closed)
         # goes once its session is older than the scan window, so it can't come back.
         # Shown sessions stay until their real state changes, however long that takes.
-        if rec.get("hidden") or color_of(rec) == "read":
-            if now - max(rec.get("updated_at", 0), rec.get("seen_at", 0)) > RECENT:
+        # Orca persists activity.unread across restarts, so keep its read tombstones
+        # for up to 30 days even while Orca is offline.
+        ttl = 30 * RECENT if (is_orca and rec.get("app_unread")) else RECENT
+        if not facts.get(key, {}).get("listed") and (rec.get("hidden") or color_of(rec) == "read"):
+            if now - max(rec.get("updated_at", 0), rec.get("seen_at", 0)) > ttl:
                 remove(key)
                 continue
-        if json.dumps(rec, sort_keys=True) != before.get(key):
+        prev = before.get(key, {})
+        changed = rec.keys() ^ prev.keys() | {k for k in rec.keys() & prev.keys() if rec[k] != prev[k]}
+        if changed and (not is_orca or changed - orca.DISPLAY_FIELDS):
             save(key, rec)
         if not rec.get("hidden"):
             rec["_key"] = key
@@ -1488,12 +1862,14 @@ def cmd_open(key):
             return
         if rec.get("state") == "done" and not rec.get("seen"):
             rec["seen"], rec["seen_at"] = True, int(time.time())
-            save(key, rec)
+            save(key, rec, notify=True)
     jump = rec.get("jump") or {}
     agent = AGENTS.get(rec.get("tool"))
     default = agent.bundle if agent else CLAUDE_BUNDLE
     debug_log("open", {"key": key, "state": rec.get("state"), "jump": jump})
-    if jump.get("kind") == "url":
+    if jump.get("kind") == "orca" and isinstance(agent, Orca):
+        agent.open(jump)
+    elif jump.get("kind") == "url":
         # The deep link switches the app to the session; then bring the app forward.
         subprocess.call(["/usr/bin/open", jump["target"]])
         _activate(jump.get("fallback") or default)
@@ -1509,13 +1885,14 @@ def cmd_seen_all():
         for r in all_records():
             if r.get("state") == "done" and not r.get("seen"):
                 r["seen"], r["seen_at"] = True, int(time.time())
-                save(r.pop("_key"), r)
+                save(r.pop("_key"), r, notify=True)
 
 
 def cmd_status():
     """The sessions to show and how many of each kind. The menu bar app reads this."""
+    orca_rows = AGENTS["orca"].rows()
     with Lock():
-        records = [r for r in collect() if color_of(r) in KINDS]
+        records = [r for r in collect(orca_rows) if color_of(r) in KINDS]
     # Newest first by when each entered its state, not by its last event, so running
     # sessions keep their place while they work.
     records.sort(key=lambda r: -(r.get("since") or r.get("updated_at", 0)))
@@ -1537,8 +1914,9 @@ def cmd_status():
 
 
 def cmd_dump():
+    orca_rows = AGENTS["orca"].rows()
     with Lock():
-        collect()
+        collect(orca_rows)
         records = all_records()
     print(json.dumps(records, ensure_ascii=False, indent=2))
 

@@ -1,6 +1,6 @@
 # agent-status 设计
 
-在 macOS 菜单栏放一个状态灯，汇总 Claude Code、Codex 和 Antigravity 的会话状态。点击下拉菜单里的会话，可以跳回对应的应用。
+在 macOS 菜单栏放一个状态灯，汇总 Claude Code、Codex、Antigravity、T3 Code 和 Orca 的会话状态。点击下拉菜单里的会话，可以跳回对应的应用。
 
 | 颜色 | 含义 |
 |---|---|
@@ -28,6 +28,7 @@ Antigravity hooks ─┘                                        <agent>-<session
                         再交给同一个状态机)                     │
                                                                ▼
 Claude Code 会话登记 ~/.claude/sessions/<pid>.json ──────────────►│（没有 hook）
+Orca 本机运行时（Unix socket）─────────────────────────────────►│（没有 hook）
                                                                ▼
                                      菜单栏 App 监听目录 → agent-status status → 徽标 + 面板
                                                                │ 点击
@@ -120,13 +121,15 @@ Desktop 和 Codex App 退出时会给会话发 `SessionEnd`。会话本身保留
 | Claude Desktop | `CLAUDE_CODE_HOST_SESSION_ID` 存在 | `url`：`claude://claude.ai/epitaxy/$CLAUDE_CODE_HOST_SESSION_ID` |
 | Codex App | `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` 以 `desktop` 结尾（不分大小写，实测值 `Codex Desktop`），或数据库里 `originator = Codex Desktop` | `url`：`codex://threads/<session_id>` |
 | 终端里的 CLI（两者都一样） | 以上都不满足 | `app`：根据 `TERM_PROGRAM` 激活对应终端（iTerm、Terminal、Ghostty、VS Code 等）。v2 再按 tty 精确定位到具体 tab |
+| Orca | Orca 运行时给出的工作区和窗格标识 | `orca`：用本机运行时跳到已存在的聊天或在线终端窗格 |
 
 ## 4. 显示层：原生菜单栏 App
 
 `app/main.swift`，单文件 SwiftUI + AppKit，`install` 时用 `swiftc` 编译成 `build/Agent Status.app`（`LSUIElement`，没有 Dock 图标），用 LaunchAgent `io.github.agent-status` 登录时启动。第一版用的是 SwiftBar 插件，但 SwiftBar 的下拉菜单是系统 NSMenu，只能一行行文字，做不出卡片、分段控件这类面板，所以换成了自己的 App。
 
 - **只负责画。** 状态逻辑全在 `bin/agent-status`，App 运行 `agent-status status` 拿 JSON（各类数量 + 要显示的会话），点击时运行 `agent-status open <key>` / `seen-all`。
-- **什么时候刷新：** 用 `DispatchSource` 监听状态目录，hook 写完文件就立即刷新；用 FSEvents（文件级事件）监听 `~/.claude/sessions`，Claude Code 一改登记文件就刷新（它是原地写，目录监听收不到）；打开面板时刷新；徽标上有会话时每 30 秒刷新一次（让第 2 节的校正能跟上 Esc、拒绝审批、在 App 里点开这类不发 hook 的变化），没有会话时不做任何定时刷新。一次刷新大约 0.1 秒 CPU。正在跑时又来的刷新请求合并成一次。
+- **什么时候刷新：** 用 `DispatchSource` 监听状态目录里的 `.changed` 标记文件（只有 hook、点击打开、全部已读会触发，扫描写回状态文件不会再触发一次刷新），立即刷新；用 FSEvents（文件级事件）监听 `~/.claude/sessions`，Claude Code 一改登记文件就立即刷新（它是原地写，目录监听收不到）；打开面板时刷新；徽标上有会话时每 30 秒刷新一次（让第 2 节的校正能跟上 Esc、拒绝审批、在 App 里点开这类不发 hook 的变化），没有会话时不做任何定时刷新。一次刷新大约 0.2 秒 CPU（总墙钟约 0.20–0.24 秒）。正在跑时又来的刷新请求合并成一次。
+- **SQLite WAL 监听与节流：** Orca 的聊天数据库（`agent-session-domain.db-wal`）和终端状态缓存（`agent-hooks/last-status.db-wal`）用 `DispatchSource` 监听实时写入，并配合 FSEvents 捕获文件新建、checkpoint 与 `orca-runtime.json` 变化；Orca 的 WAL 刷新设**最小间隔约 3 秒**（距上次刷新超过 3 秒时约 200ms 后执行；连续写入时合并为每 3 秒最多一次，并在写入停止后补跑最后一次以捕获最终状态）。T3 Code 的 `statev2.sqlite-wal` 用独立的 **0.25 秒 debounce（最长等待 3 秒）**，既防流式输出刷屏，又不拖慢最终状态的显示。Orca 启动、退出或切到前台时仍立即刷新。
 - **徽标：** 一个圆角胶囊，分成黄 / 绿 / 蓝三段实心色块，数字写在色块里（黄底用深色字，绿、蓝底用白字），三段一直显示；数量为 0 的那段颜色变淡，突出有会话的段。用 AppKit 按屏幕倍率直接画，颜色固定，在深浅两种菜单栏里都醒目。
 - **面板：** 三个状态块（等你处理、运行中、已完成未读），点一下只看这一类，再点取消；全部 / Claude / Codex 分段筛选，带各自的会话数；按"等你处理 → 已完成未读 → 运行中"分组的会话行，每行显示应用图标、标题、状态、多久以前、最后一条提示词，点击跳回；底部是"全部已读"（有未读时才出现）、"打开状态目录"和"退出"。会话超过 6 个时列表可滚动。截图见 `docs/images/panel.png`。
 - 面板语言跟随系统（中文或英文）。
@@ -162,6 +165,13 @@ Desktop 和 Codex App 退出时会给会话发 `SessionEnd`。会话本身保留
 - `install` / `uninstall`：写入、移除它的钩子配置。
 
 菜单栏 App 不认识具体的 agent：`status` 输出里每个会话带 `app`（显示名）和 `bundle`（图标用），筛选栏按实际出现的 agent 生成。
+
+### Orca
+
+- 本机安装 `/Applications/Orca.app` 后自动启用。状态通过 Orca CLI 使用的本机 Unix socket 读取（放在状态锁外执行，避免阻塞 hook）。查询 `worktree.ps` 的快照，取得 `agent.list` 使用的状态、进入状态的时间，以及 Orca 的未读判定。较旧的运行时读不到工作区快照时直接查询 `agent.list`。单次 RPC 超时 0.5 秒，无需起 Node 进程：传输失败或超时时保持上次记录不动（不闪烁、不清理）；只有运行时确实离线（无 runtime 文件或连接被拒）才隐藏会话。该接口和数据库结构会随版本变化。[Orca CLI 实现](https://github.com/stablyai/orca/blob/8958ee2614bcb98ed5b7237f0c325ea299fc318a/src/cli/agents/agent-conversations.ts)
+- Orca 的 `working` 显示为运行中，`blocked` 和 `waiting` 显示为等你处理，`done` 且带 `interrupted: true` 的轮次映射为 `idle`（不显示），其余 `done` 按 Orca 的未读标记显示。读不到标记时，只有 Agent Status 看到会话从运行或等待进入完成才显示未读。只在状态或进入状态的时间（`since`）变化时更新 `updated_at` 并写盘，标题或提示词等展示字段变化不重写记录；并发扫描拿到 `stateStartedAt` 早于现有 `since` 的旧行时直接跳过，避免把较新状态或本地已读覆盖回去。仍在 Orca 列表里的已读记录不会被清理，带 `app_unread` 的 Orca 已读记录即使在 Orca 退出/重启期间也保留最多 30 天，避免重启后复发为未读。
+- Claude、Codex、Antigravity 的 hook 根据 `ORCA_AGENT_SESSION_ID`、Orca 终端环境标记、`CLAUDE_CODE_ENTRYPOINT=orca` 或 `__CFBundleIdentifier=com.stablyai.orca` 跳过它托管的会话。Claude 的 registry 还通过 `entrypoint = orca` 或所属 App 识别。只读打开 `agent-session-domain.db`（无 `-wal` 时用 `immutable=1`，保证 Orca 正常退出后仍能识别 Orca 创建的会话）和 `agent-hooks/last-status.db`，读取出错（忙等超时、缺少 `-shm` 等）时沿用状态目录中 `.orca-managed` 缓存的上一次成功集合，避免单次读取失败导致去重失效。仅对 Orca 当前在线会话或 Orca 创建且无更新独立活动的会话在视图层去重，不永久删除独立恢复（如回到 Codex App 或在 iTerm 里 resume）的会话记录。
+- `orca://` 在当前版本没有通用会话路由。点击本机聊天时先查询现有的标签，再定位到该聊天；在线终端先解析窗格的 handle，再用 `terminal switch` 对应的 `terminal.focus` 定位。休眠窗格、远程工作区和失效目标只把正在运行的 Orca 切到前台。[Orca URL 路由](https://github.com/stablyai/orca/blob/8958ee2614bcb98ed5b7237f0c325ea299fc318a/src/main/startup/open-routing/orca-deep-link-url.ts)
 
 ### Antigravity（实验性）
 

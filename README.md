@@ -2,12 +2,13 @@
 
 # Agent Status
 
-A macOS menu bar indicator for Claude Code, Codex and Antigravity sessions.
+A macOS menu bar indicator for Claude Code, Codex, Antigravity, T3 Code and Orca sessions.
 
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)
 ![Claude Code](https://img.shields.io/badge/Claude%20Code-CLI%20%26%20Desktop-D97757)
 ![Codex](https://img.shields.io/badge/Codex-CLI%20%26%20app-412991)
 ![Antigravity](https://img.shields.io/badge/Antigravity-experimental-4285F4)
+![Orca](https://img.shields.io/badge/Orca-chat%20%26%20terminal-2C7A7B)
 
 <img src="docs/images/menu-bar.png" width="340" alt="The menu bar badge in a light and a dark menu bar: one pill of a yellow block with 1, a green block with 2 and a blue block with 2">
 
@@ -21,7 +22,7 @@ The badge shows how many sessions are in each state:
 | 🟢 **Running** | working right now |
 | 🔵 **Unread** | finished, and you haven't looked at it yet |
 
-Click the badge to open the panel. Click a session to jump back to it in Claude Code Desktop, the Codex app, Antigravity, or the terminal it runs in.
+Click the badge to open the panel. Click a session to jump back to its app or terminal. Orca chats and terminals appear together under **Orca** in the agent filter.
 
 <p align="center">
   <img src="docs/images/panel.png" width="760" alt="The panel in light and dark mode: three status tiles, a Claude / Codex filter, and sessions grouped by Needs you, Unread and Running">
@@ -39,7 +40,7 @@ The panel follows your system appearance and language (English or Chinese).
 
 - macOS 13 or later
 - Xcode Command Line Tools (`xcode-select --install`), for `python3` and `swiftc`
-- Any of: Claude Code (CLI or Desktop), Codex (CLI 0.169+ or app), Antigravity (2.34+)
+- Any of Claude Code (CLI or Desktop), Codex (CLI 0.169+ or app), Antigravity (2.34+), T3 Code, or Orca
 
 ## Install
 
@@ -72,27 +73,28 @@ To uninstall:
 
 1. Codex and Antigravity call `bin/agent-status hook` on their events. It writes one JSON file per session to `~/.agent-status/`.
 2. The app watches that folder and updates as soon as a file changes.
-3. Claude Code keeps its own live state in its session registry (`~/.claude/sessions/<pid>.json`: busy, waiting, idle). The app watches it and takes running / needs you / finished from there; Claude Code has no hooks installed. A terminal session jumps back to the app its process runs in (iTerm, Terminal, VS Code…). Sessions run by T3 Code are left to the T3 Code adapter.
-4. Some changes don't fire a hook, such as pressing Esc in Claude Code. To catch these, the app also checks session transcripts and the apps' own session records when you open the panel, and every 30 seconds while the badge shows any session. When nothing is shown, it does no periodic work. Each check takes about 0.1 seconds of CPU.
+3. Claude Code keeps its live state in its session registry (`~/.claude/sessions/<pid>.json`). The app watches it for running, waiting and finished turns. Claude Code needs no hooks. A terminal session jumps back to the app its process runs in (iTerm, Terminal, VS Code…).
+4. Agent Status reads Orca's running local app over its Unix socket and watches the chat and terminal SQLite logs for changes. Orca needs no Agent Status hooks. Sessions managed by Orca or T3 Code appear under their respective apps.
+5. Some changes don't fire a hook, such as pressing Esc in Claude Code. To catch these, the app also checks transcripts and the apps' own session records when you open the panel, and every 30 seconds while the badge shows any session. When nothing is shown, it does no periodic work. Each check takes about 0.2 seconds of CPU (~0.2–0.24s wall time).
 
-| Event | Claude Code | Codex | Antigravity | State |
-|---|---|---|---|---|
-| Working | registry `busy` | `UserPromptSubmit` | `PreInvocation` | 🟢 Running |
-| Approval or question | registry `waiting` (plan / question from the transcript) | `PermissionRequest` | `PreToolUse` (ask tools), transcript | 🟡 Needs you |
-| Turn finished | registry `idle` + transcript | `Stop` | `Stop` | 🔵 Unread |
-| Interrupted | transcript | `Interrupt` | transcript | hidden |
+| Event | Claude Code | Codex | Antigravity | Orca | State |
+|---|---|---|---|---|---|
+| Working | registry `busy` | `UserPromptSubmit` | `PreInvocation` | `working` | 🟢 Running |
+| Approval or question | registry `waiting` (plan / question from the transcript) | `PermissionRequest` | `PreToolUse` (ask tools), transcript | `blocked` or `waiting` | 🟡 Needs you |
+| Turn finished | registry `idle` + transcript | `Stop` | `Stop` | `done` + unread mark | 🔵 Unread |
+| Interrupted or closed | transcript | `Interrupt` | transcript | `interrupted` or closed | hidden |
 
-There are no timeouts. A session keeps its state until the session itself changes, so a long task stays **Running** and an unread result stays **Unread**. An unread session clears when you open it in the panel or in the app, or send it a new message. If the Claude or Codex app quits during a turn, that turn ends. A terminal session ends when its process is gone, even if it never sent its end hook.
+Session states have no timeouts. A session keeps its state until the session itself changes, so a long task stays **Running** and an unread result stays **Unread**. An unread session clears when you open it in the panel or in the app, or send it a new message. If the Claude or Codex app quits during a turn, that turn ends. A terminal session ends when its process is gone, even if it never sent its end hook.
 
-A finish counts as unread only if Agent Status saw that turn running, or the app itself marks it unread (Claude Desktop's sidebar, the Codex app). Reopening an old chat doesn't bring it back as unread. When the app marks a chat unread, including **Mark as unread** by hand, it shows here too, however old the chat is.
+A finish counts as unread only if Agent Status saw that turn running, or the app itself marks it unread (Claude Desktop, the Codex app, and Orca). Reopening an old chat doesn't bring it back as unread. When the app marks a chat unread, including **Mark as unread** by hand, it shows here too, however old the chat is.
 
-Only sessions you started are shown. Subagents, and the Codex app's internal background sessions, are skipped.
+The standalone adapters skip subagents and the Codex app's internal background sessions. Orca follows its own agent list.
 
 See [DESIGN.md](DESIGN.md) (in Chinese) for the full design.
 
 ## Privacy
 
-Everything stays on your Mac, and Agent Status makes no network requests. It only reads the agents' files. It writes to:
+Everything stays on your Mac. Agent Status reads the agents' files and queries Orca over a local Unix socket. It writes to:
 
 - `~/.agent-status/`
 - its LaunchAgent
@@ -114,6 +116,7 @@ To log every hook event to `~/.agent-status/debug.log`, run `touch ~/.agent-stat
 ## Limitations
 
 - Jumping back uses deep links that Claude and Codex don't document. If a link stops working, clicking still brings the app to the front. Antigravity has no link to a single conversation, so clicking brings Antigravity to the front.
+- Orca jumps to existing local chats and live terminal panes. For a sleeping pane, a remote workspace or an unavailable target, the click brings the running Orca app to the front. The local runtime and database formats can change with Orca updates.
 - Antigravity support is experimental: running and finished are tested with real sessions; "needs you" is built from its documentation and hasn't been seen in a real session yet.
 - Changes that don't fire a hook, like an Antigravity interruption, can take up to 30 seconds to show.
 - Agent Status can tell when a terminal session's process is gone for Claude Code and Codex, not yet for the Antigravity CLI.

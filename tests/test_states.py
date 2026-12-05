@@ -12,7 +12,9 @@ HOME = os.path.join(D, "home")
 os.makedirs(HOME)
 base = dict(os.environ, AGENT_STATUS_DIR=D, CLAUDE_CODE_ENTRYPOINT="cli", HOME=HOME)
 for _k in ("CLAUDE_CODE_HOST_SESSION_ID", "T3CODE_THREAD_ID", "T3_ACP_MCP_NODE",
-           "T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION", "__CFBundleIdentifier"):
+           "T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION", "ORCA_AGENT_SESSION_ID",
+           "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID",
+           "CODEX_HOME", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "__CFBundleIdentifier"):
     base.pop(_k, None)
 os.makedirs(D, exist_ok=True)
 def iso(): return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
@@ -351,6 +353,337 @@ expect("Codex app thread running", codex_state(live.sid), "running/seen")
 cx.execute("DELETE FROM threads WHERE id = ?", (live.sid,)); cx.commit(); os.remove(live.tr)
 expect("thread deleted in the app", codex_state(live.sid), "gone")
 cx.close(); gs.close()
+
+# Orca's local session snapshot, desktop unread verdicts and provider identities.
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import socketserver
+import threading
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("agent_status", BIN)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+status = importlib.util.module_from_spec(spec)
+loader.exec_module(status)
+
+orca_dir = os.path.join(D, "orca")
+orca_app = os.path.join(D, "Orca.app")
+os.mkdir(orca_dir, 0o700)
+orca_endpoint = os.path.join(orca_dir, "rpc.sock")
+with open(os.path.join(orca_dir, "orca-runtime.json"), "w") as f:
+    json.dump({"authToken": "fixture", "transports": [{"kind": "unix", "endpoint": orca_endpoint}]}, f)
+
+orca_now = int(time.time() * 1000) + 5000
+orca_rows = [
+    {"orcaSessionId": "run", "state": "working", "stateStartedAt": orca_now,
+     "paneKey": "structured-agent-session-run:leaf", "conversationName": "Orca chat", "prompt": "first"},
+    {"orcaSessionId": "blocked", "state": "blocked", "paneKey": "terminal:blocked"},
+    {"orcaSessionId": None, "state": "waiting", "paneKey": "terminal:waiting"},
+    {"orcaSessionId": "unread", "state": "done", "stateStartedAt": orca_now,
+     "activity": {"listed": True, "unread": True}},
+    {"orcaSessionId": "on-screen", "state": "done", "stateStartedAt": orca_now,
+     "activity": {"listed": True, "unread": False}},
+    {"orcaSessionId": "interrupted", "state": "done", "interrupted": True, "stateStartedAt": orca_now,
+     "activity": {"listed": True, "unread": True}},
+]
+for row in orca_rows:
+    row["updatedAt"] = orca_now
+
+orca_methods = []
+orca_rpc_mode = {"mode": "ok"}
+class OrcaRuntime(socketserver.StreamRequestHandler):
+    def handle(self):
+        req = json.loads(self.rfile.readline())
+        method, params = req["method"], req["params"]
+        orca_methods.append((method, params))
+        if orca_rpc_mode["mode"] == "drop":
+            return
+        if orca_rpc_mode["mode"] == "error":
+            self.wfile.write((json.dumps({"id": req["id"], "ok": False, "error": {"code": "busy"}}) + "\n").encode())
+            return
+        result = {
+            "worktree.ps": {"worktrees": [
+                {"worktreeId": "folder:test", "hostId": "local", "displayName": "Test", "agents": orca_rows}
+            ]},
+            "session.tabs.list": {"tabs": [{"id": "agent-session:run", "type": "agent-session"}]},
+            "terminal.resolvePane": {"terminal": {"handle": "term_fixture"}},
+        }.get(method, {})
+        response = dict(id=req["id"], ok=req["authToken"] == "fixture", result=result)
+        self.wfile.write((json.dumps(response) + "\n").encode())
+
+managed_env = dict(base, ORCA_AGENT_SESSION_ID="orca_session_id:run")
+for tool, event in (("claude", "UserPromptSubmit"), ("codex", "UserPromptSubmit"), ("antigravity", "Stop")):
+    if tool == "antigravity":
+        sess = Agy("orca-hook-" + tool)
+        sess.env = dict(base, ORCA_TERMINAL_HANDLE="term_fixture")
+    else:
+        sess = S("orca-hook-" + tool, managed_env, tool)
+    output = sess.hook(event)
+    expect("Orca hook ignored by " + tool, sess.state(), "hidden")
+    if tool == "antigravity":
+        expect("Orca Antigravity hook still responds", output, {"decision": "allow"})
+
+# Rework #8: __CFBundleIdentifier == com.stablyai.orca also identifies Orca hooks.
+orca_bundle_codex = S("orca-bundle-codex", dict(base, __CFBundleIdentifier="com.stablyai.orca"), "codex")
+orca_bundle_codex.hook("UserPromptSubmit")
+expect("Orca __CFBundleIdentifier hook ignored by codex", orca_bundle_codex.state(), "hidden")
+
+# Existing hook records, and Claude's live registry, also must not revive a duplicate.
+claude_managed = S("orca-registry", base)
+claude_managed.hook("UserPromptSubmit")
+registry = os.path.join(HOME, ".claude", "sessions", "orca.json")
+with open(registry, "w") as f:
+    json.dump({"pid": os.getpid(), "sessionId": claude_managed.sid, "entrypoint": "orca",
+               "kind": "sdk", "status": "busy", "statusUpdatedAt": orca_now}, f)
+codex_managed = S("orca-native-codex", base, "codex", {"thread_source": "user"})
+codex_managed.line({"type": "event_msg", "payload": {"type": "task_started"}})
+codex_resumed = S("orca-resumed-codex", base, "codex", {"thread_source": "user"})
+codex_resumed.line({"type": "event_msg", "payload": {"type": "task_started"}})
+codex_fork_parent = S("orca-fork-parent-codex", base, "codex", {"thread_source": "user"})
+codex_fork_parent.line({"type": "event_msg", "payload": {"type": "task_started"}})
+codex_returned = S("orca-returned-codex", base, "codex", {"thread_source": "user"})
+codex_returned.line({"type": "event_msg", "payload": {"type": "task_started"}})
+with contextlib.closing(sqlite3.connect(os.path.join(CX, "state_5.sqlite"))) as db:
+    for s, title in (
+        (codex_managed, "Orca chat"),
+        (codex_resumed, "Resumed chat"),
+        (codex_fork_parent, "Fork parent"),
+        (codex_returned, "Returned to Codex"),
+    ):
+        db.execute("INSERT INTO threads VALUES (?, ?, '/tmp/p', '', ?, 0, 'Codex Desktop', 'user', ?)",
+                   (s.sid, s.tr, title, orca_now))
+    db.commit()
+agy_managed = Agy("orca-native-agy")
+agy_managed.hook("PreInvocation")
+agy_managed.step(type="RUN_COMMAND", status="WAITING")
+claude_resumed = S("orca-resumed-claude", base)
+with open(os.path.join(HOME, ".claude", "sessions", "resumed.json"), "w") as f:
+    json.dump({"pid": os.getpid(), "sessionId": claude_resumed.sid, "entrypoint": "cli",
+               "kind": "interactive", "status": "busy", "statusUpdatedAt": orca_now}, f)
+os.mkdir(os.path.join(orca_dir, "agent-hooks"))
+orca_domain = sqlite3.connect(os.path.join(orca_dir, "agent-session-domain.db"))
+orca_hooks = sqlite3.connect(os.path.join(orca_dir, "agent-hooks", "last-status.db"))
+for db in (orca_domain, orca_hooks):
+    db.execute("PRAGMA journal_mode = WAL")
+orca_domain.execute("CREATE TABLE agent_session_records (record_json TEXT)")
+for rec_json in (
+    # Created by Orca: stays deduplicated even after Orca quits (rework #5).
+    {"sessionId": "chat-created-codex", "provider": "codex", "updatedAt": orca_now,
+     "providerHandleChain": [{"origin": "created", "handle": {"threadId": codex_managed.sid}}]},
+    # Resumed in Orca previously, not currently listed: must NOT be deduplicated (rework #6).
+    {"sessionId": "chat-resumed-codex", "provider": "codex", "updatedAt": orca_now,
+     "providerHandleChain": [{"origin": "resumed", "handle": {"threadId": codex_resumed.sid}}]},
+    # Forked in Orca: older parent handle must NOT be deduplicated (rework #6).
+    {"sessionId": "chat-forked-codex", "provider": "codex", "updatedAt": orca_now,
+     "providerHandleChain": [{"origin": "resumed", "handle": {"threadId": codex_fork_parent.sid}},
+                             {"origin": "forked", "handle": {"threadId": "orca-fork-child"}}]},
+    # Created in Orca, later resumed in Codex App with a newer standalone hook (rework #6).
+    {"sessionId": "chat-returned-codex", "provider": "codex", "updatedAt": orca_now - 60000,
+     "providerHandleChain": [{"origin": "created", "handle": {"threadId": codex_returned.sid}}]},
+    # Created in Orca, later resumed standalone in iTerm (rework #6).
+    {"sessionId": "chat-resumed-claude", "provider": "claude", "updatedAt": orca_now,
+     "providerHandleChain": [{"origin": "created", "handle": {"sessionId": claude_resumed.sid}}]},
+):
+    orca_domain.execute("INSERT INTO agent_session_records VALUES (?)", (json.dumps(rec_json),))
+orca_hooks.execute("CREATE TABLE rows (key TEXT, value TEXT)")
+orca_hooks.execute("INSERT INTO rows VALUES (?, ?)", ("entry\x00terminal:blocked", json.dumps({
+    "payload": {"agentType": "antigravity"}, "providerSession": {"id": agy_managed.sid}
+})))
+for db in (orca_domain, orca_hooks):
+    db.commit()
+# Simulate user returning to Codex App after Orca's older updatedAt.
+codex_returned.hook("UserPromptSubmit", prompt="back in codex")
+
+# Rework #9: _sqlite_rows with literal=True handles glob metacharacters in paths.
+glob_db = os.path.join(orca_dir, "literal[1].sqlite")
+with contextlib.closing(sqlite3.connect(glob_db)) as db:
+    db.execute("CREATE TABLE kv (k TEXT)")
+    db.execute("INSERT INTO kv VALUES ('ok')")
+    db.commit()
+expect("sqlite_rows literal path with glob chars",
+       status._sqlite_rows(glob_db, "SELECT k FROM kv", (), literal=True), [("ok",)])
+
+def current_status():
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        status.cmd_status()
+    return json.loads(out.getvalue())["sessions"]
+
+with patch.dict(os.environ, base, clear=True), patch.multiple(status, STATE_DIR=D, CODEX_HOME="~/.codex",
+                                                                ORCA_APP=orca_app, ORCA_DATA=orca_dir), \
+     patch.object(status, "_app_of", return_value="com.googlecode.iterm2"):
+    status.AGENTS["claude"]._apps.clear()
+    with socketserver.UnixStreamServer(orca_endpoint, OrcaRuntime) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            expect("Orca uninstalled skips runtime", any(r["tool"] == "orca" for r in current_status()), False)
+            expect("Orca uninstalled sends no RPC", orca_methods, [])
+            os.mkdir(orca_app)
+            sessions = current_status()
+            keys = {r["key"] for r in sessions}
+            expect("Orca has its own group and bundle",
+                   {(r["app"], r["bundle"]) for r in sessions if r["tool"] == "orca"},
+                   {("Orca", "com.stablyai.orca")})
+            # Rework #7: interrupted row is hidden, so only 4 active Orca rows appear.
+            expect("Orca maps chat, terminal and interrupted states",
+                   sorted(r["kind"] for r in sessions if r["tool"] == "orca"),
+                   ["running", "unread", "waiting", "waiting"])
+            expect("Orca interrupted session is hidden", "orca-interrupted" in keys, False)
+            expect("Orca registry, Codex chat and Antigravity transcript are deduplicated",
+                   keys & {"claude-" + claude_managed.sid,
+                           "codex-" + codex_managed.sid,
+                           "antigravity-" + agy_managed.sid}, set())
+            # Rework #6: resumed, fork-parent, returned Codex and standalone iTerm Claude remain visible.
+            expect("Orca dedup preserves resumed/forked/standalone sessions",
+                   {"codex-" + codex_resumed.sid,
+                    "codex-" + codex_fork_parent.sid,
+                    "codex-" + codex_returned.sid,
+                    "claude-" + claude_resumed.sid} <= keys, True)
+
+            # Rework #1 (Python): display-only/updatedAt churn does not rewrite record or touch .changed.
+            changed_marker = os.path.join(D, ".changed")
+            marker_before = os.stat(changed_marker).st_mtime_ns if os.path.exists(changed_marker) else None
+            saved_keys = []
+            orig_save = status.save
+            def spy_save(k, rec, notify=False):
+                saved_keys.append((k, notify))
+                return orig_save(k, rec, notify=notify)
+            orca_rows[0].update(updatedAt=orca_now + 2000, conversationName="Renamed chat", prompt="second")
+            with patch.object(status, "save", side_effect=spy_save):
+                sessions = current_status()
+            run_out = next(r for r in sessions if r["key"] == "orca-run")
+            expect("Orca display churn does not rewrite record", any(k == "orca-run" for k, _ in saved_keys), False)
+            expect("Orca display churn still returns fresh title/prompt and keeps since",
+                   (run_out["name"], run_out["prompt"], run_out["updated_at"]),
+                   ("Renamed chat", "second", orca_now / 1000))
+            marker_after = os.stat(changed_marker).st_mtime_ns if os.path.exists(changed_marker) else None
+            expect("Orca scan never touches .changed", marker_after, marker_before)
+
+            # Rework #3: transient RPC error keeps existing Orca sessions intact (no flicker / wipe).
+            orca_rpc_mode["mode"] = "drop"
+            sessions_drop = current_status()
+            expect("Orca RPC drop keeps existing sessions",
+                   sorted(r["kind"] for r in sessions_drop if r["tool"] == "orca"),
+                   ["running", "unread", "waiting", "waiting"])
+            orca_rpc_mode["mode"] = "error"
+            sessions_err = current_status()
+            expect("Orca RPC error keeps existing sessions",
+                   sorted(r["kind"] for r in sessions_err if r["tool"] == "orca"),
+                   ["running", "unread", "waiting", "waiting"])
+            orca_rpc_mode["mode"] = "ok"
+
+            # Round 2 #3: transient Orca DB read failure keeps cached dedup intact and writes no duplicate file.
+            dup_codex_file = os.path.join(D, "codex-" + codex_managed.sid + ".json")
+            if os.path.exists(dup_codex_file):
+                os.remove(dup_codex_file)
+            with patch.object(status.Orca, "_db_rows", return_value=None):
+                db_fail_keys = {r["key"] for r in current_status()}
+            expect("Orca DB read failure keeps cached dedup",
+                   db_fail_keys & {"codex-" + codex_managed.sid, "antigravity-" + agy_managed.sid}, set())
+            expect("Orca DB read failure does not persist duplicate Codex record",
+                   os.path.exists(dup_codex_file), False)
+
+            # Rework #4: Mark read sticks even after >24h while still listed in Orca.
+            status.cmd_seen_all()
+            expect("Orca local Mark read sticks", any(r["key"] == "orca-unread" for r in current_status()), False)
+            unread_path = os.path.join(D, "orca-unread.json")
+            with open(unread_path) as f:
+                aged = json.load(f)
+            aged["updated_at"] = aged["seen_at"] = time.time() - status.RECENT - 3600
+            with open(unread_path, "w") as f:
+                json.dump(aged, f)
+            expect("Orca aged read record is not cleaned while listed",
+                   any(r["key"] == "orca-unread" for r in current_status()), False)
+            expect("Orca aged read record still exists on second scan",
+                   (os.path.exists(unread_path), any(r["key"] == "orca-unread" for r in current_status())),
+                   (True, False))
+
+            orca_rows[3]["activity"]["unread"] = False
+            current_status()
+            orca_rows[3]["activity"]["unread"] = True
+            expect("Orca can mark it unread again", any(r["key"] == "orca-unread" for r in current_status()), True)
+            with patch.object(status.subprocess, "run"):
+                status.cmd_open("orca-run")
+                status.cmd_open("orca-blocked")
+            expect("Orca chat and live terminal jump",
+                   [m for m, _ in orca_methods[-4:]],
+                   ["session.tabs.list", "session.tabs.activate", "terminal.resolvePane", "terminal.focus"])
+
+            # Observed completion -> unread without verdict; interrupted only applies to done (round 2 #4).
+            orca_rows[0].update(state="done", stateStartedAt=orca_now + 1000)
+            expect("Orca observed completion is unread without a verdict",
+                   next(r["kind"] for r in current_status() if r["key"] == "orca-run"), "unread")
+            orca_rows[0].update(state="working", interrupted=True, stateStartedAt=orca_now + 2000)
+            expect("Orca working with stale interrupted flag stays running",
+                   next(r["kind"] for r in current_status() if r["key"] == "orca-run"), "running")
+            orca_rows[0].update(state="done", interrupted=True, stateStartedAt=orca_now + 3000,
+                                activity={"listed": True, "unread": True})
+            expect("Orca running -> interrupted becomes hidden",
+                   any(r["key"] == "orca-run" for r in current_status()), False)
+
+            # Round 2 #5: stale concurrent row with stateStartedAt < rec["since"] is ignored.
+            orca_rows[0].update(state="done", interrupted=False, stateStartedAt=orca_now + 4000,
+                                activity={"listed": True, "unread": True})
+            expect("Orca newer done is unread",
+                   next(r["kind"] for r in current_status() if r["key"] == "orca-run"), "unread")
+            status.cmd_seen_all()
+            expect("Orca newer done marked read", any(r["key"] == "orca-run" for r in current_status()), False)
+            stale_rows = [dict(orca_rows[0], state="working", stateStartedAt=orca_now + 1000)] + orca_rows[1:]
+            with status.Lock():
+                status.collect(stale_rows)
+            run_rec = status.load("orca-run")
+            expect("Orca stale concurrent row does not revert state or seen",
+                   (run_rec["state"], run_rec["seen"], run_rec["since"]),
+                   ("done", True, (orca_now + 4000) / 1000))
+
+            # Prepare round 2 #1: mark orca-unread read and age >24h before simulating Orca quit & restart.
+            status.cmd_seen_all()
+            with open(unread_path) as f:
+                aged = json.load(f)
+            aged["updated_at"] = aged["seen_at"] = time.time() - status.RECENT - 3600
+            with open(unread_path, "w") as f:
+                json.dump(aged, f)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    # Rework #5: cleanly closed SQLite (no -wal/-shm) keeps Orca-created Codex threads deduplicated offline.
+    orca_domain.close()
+    orca_hooks.close()
+    domain_db = os.path.join(orca_dir, "agent-session-domain.db")
+    expect("Orca clean close removes WAL", os.path.exists(domain_db + "-wal"), False)
+    offline_sessions = current_status()
+    expect("Orca installed but offline hides stale statuses",
+           any(r["tool"] == "orca" for r in offline_sessions), False)
+    expect("Orca offline still deduplicates Orca-created Codex thread",
+           "codex-" + codex_managed.sid in {r["key"] for r in offline_sessions}, False)
+    expect("Orca offline still shows resumed Codex thread",
+           "codex-" + codex_resumed.sid in {r["key"] for r in offline_sessions}, True)
+
+    # Round 2 #3 (real filesystem): -wal without -shm returns None and falls back to .orca-managed cache.
+    open(domain_db + "-wal", "w").close()
+    expect("Orca WAL without SHM triggers read-failure fallback",
+           status.Orca._db_rows("agent-session-domain.db", "SELECT 1"), None)
+    expect("Orca WAL without SHM still deduplicates via cache",
+           "codex-" + codex_managed.sid in {r["key"] for r in current_status()}, False)
+    os.remove(domain_db + "-wal")
+
+    # Round 2 #1: after >24h offline quit + Orca restart, previously read session stays read (not unread).
+    os.remove(orca_endpoint)
+    with socketserver.UnixStreamServer(orca_endpoint, OrcaRuntime) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            restarted = current_status()
+            expect("Orca aged read session stays read after Orca quit and restart",
+                   any(r["key"] == "orca-unread" for r in restarted), False)
+        finally:
+            server.shutdown()
+            thread.join()
 
 shutil.rmtree(D, ignore_errors=True)
 print("%d failed" % len(FAILED) if FAILED else "all passed")
